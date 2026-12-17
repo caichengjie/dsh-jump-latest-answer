@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Jump to the previous or next question",
+    "description": "Adds up and down buttons to the session header utilities. Up returns to the nearest question, including one scrolled above the viewport, and moves to earlier questions; down visits later questions and then jumps to the bottom of the conversation.",
+    "detail": "docs/DETAIL.md"
+  }
+}

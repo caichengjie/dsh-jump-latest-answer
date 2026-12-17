@@ -1,0 +1,3 @@
+- insert:
+    - id: jump-latest-answer
+      name: '@local/dsh-jump-latest-answer'
