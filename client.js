@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     const NS = 'jumpLatestAnswer'
     const TOP_SPACE = 24
     const QUESTION_KINDS = '[data-chat-flow-kind="user"], [data-chat-flow-kind="steering"]'
+    const CLIPPING_OVERFLOW = new Set(['auto', 'scroll', 'hidden', 'clip', 'overlay'])
     const STYLE = `
 .dsh-jla-button {
   box-sizing: border-box;
@@ -44,46 +45,108 @@ window.__ModuleLoader__.load({
 }
 `
 
-    function visibleChat(doc, sessionId) {
-      if (doc === null || doc === undefined) return null
-      const nodes = Array.from(doc.querySelectorAll('[data-conversation-content][data-conversation-region="chat"]'))
+    function intersect(first, second) {
+      const left = Math.max(first.left, second.left)
+      const top = Math.max(first.top, second.top)
+      const right = Math.min(first.right, second.right)
+      const bottom = Math.min(first.bottom, second.bottom)
+      return right > left && bottom > top ? { left, top, right, bottom } : null
+    }
+
+    function viewportRect(element) {
+      const rect = element.getBoundingClientRect()
+      const left = rect.left + element.clientLeft
+      const top = rect.top + element.clientTop
+      return { left, top, right: left + element.clientWidth, bottom: top + element.clientHeight }
+    }
+
+    function isDisplayed(element) {
+      const view = element.ownerDocument?.defaultView
+      if (view === undefined || view === null) return false
+      for (let node = element; node !== null && node.nodeType === 1; node = node.parentElement) {
+        if (node.hasAttribute('hidden')) return false
+        const style = view.getComputedStyle(node)
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.contentVisibility === 'hidden' || style.opacity === '0') return false
+      }
+      return true
+    }
+
+    // Collapsed groups can leave sized bubbles inside zero-height or scrolled-away process bodies.
+    function measureBubble(bubble, scroller) {
+      if (typeof bubble.getBoundingClientRect !== 'function' || !isDisplayed(bubble)) return null
+      const rect = bubble.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return null
+      const view = bubble.ownerDocument?.defaultView
+      if (view === undefined || view === null) return null
+      let inner = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+      for (let node = bubble.parentElement; node !== null && node !== scroller; node = node.parentElement) {
+        const style = view.getComputedStyle(node)
+        if (!CLIPPING_OVERFLOW.has(style.overflowY) && !CLIPPING_OVERFLOW.has(style.overflowX)) continue
+        const clip = viewportRect(node)
+        if (!CLIPPING_OVERFLOW.has(style.overflowY)) {
+          clip.top = -Infinity
+          clip.bottom = Infinity
+        }
+        if (!CLIPPING_OVERFLOW.has(style.overflowX)) {
+          clip.left = -Infinity
+          clip.right = Infinity
+        }
+        inner = intersect(inner, clip)
+        if (inner === null) return null
+      }
+      return { rect, visible: intersect(inner, viewportRect(scroller)) }
+    }
+
+    function chatCandidates(doc, sessionId) {
+      if (doc === null || doc === undefined || typeof doc.querySelectorAll !== 'function') return []
+      const view = doc.defaultView
       const candidates = []
-      for (const node of nodes) {
+      for (const node of doc.querySelectorAll('[data-conversation-content][data-conversation-region="chat"]')) {
         if (sessionId !== undefined && sessionId !== null && node.getAttribute('data-conversation-session') !== String(sessionId)) continue
         if (node.closest('[hidden], [data-conversation-hidden], [data-side-chat-hidden]') !== null) continue
+        if (view !== null && view !== undefined && view.getComputedStyle(node).display === 'none') continue
         const rect = node.getBoundingClientRect()
         const area = rect.width * rect.height
         if (area <= 0) continue
-        candidates.push({ node, rect, area })
-      }
-      candidates.sort((a, b) => b.area - a.area)
-      return candidates.find(candidate => {
-        const scroller = candidate.node.querySelector('[data-conversation-scroll]') || candidate.node.querySelector('[data-chat-flow]')?.parentElement
-        if (scroller === undefined || scroller === null) return false
+        const scroller = node.querySelector('[data-conversation-scroll]') || node.querySelector('[data-chat-flow]')?.parentElement
+        if (scroller === undefined || scroller === null) continue
         const frame = scroller.getBoundingClientRect()
-        if (frame.width <= 0 || frame.height <= 0) return false
-        return Array.from(candidate.node.querySelectorAll('[data-message-bubble]')).some(bubble => {
-          if (bubble.getBoundingClientRect().width <= 0 || bubble.closest('[data-chat-flow-kind="turn-trigger"], [data-turn-process-hidden], [data-submission-echo], [data-conversation-hidden], [data-side-chat-hidden]') !== null) return false
-          const row = bubble.closest(QUESTION_KINDS)
-          return row !== null && candidate.node.contains(row) && row.getBoundingClientRect().width > 0
-        })
-      })?.node || null
+        if (frame.width <= 0 || frame.height <= 0) continue
+        candidates.push({ node, area })
+      }
+      return candidates.sort((a, b) => b.area - a.area)
     }
 
-    function visibleQuestions(sessionId, doc = globalThis.document) {
-      const chat = visibleChat(doc, sessionId)
+    function visibleChat(sessionId, doc = globalThis.document, origin) {
+      if (doc === null || doc === undefined) return null
+      const candidates = chatCandidates(doc, sessionId)
+      if (origin !== undefined && origin !== null && typeof origin.parentElement !== 'undefined') {
+        for (let ancestor = origin.parentElement; ancestor !== null; ancestor = ancestor.parentElement) {
+          const owned = candidates.filter(candidate => ancestor.contains(candidate.node))
+          if (owned.length > 0) return owned[0].node
+        }
+      }
+      return candidates.find(candidate => Array.from(candidate.node.querySelectorAll(QUESTION_KINDS)).some(row => row.closest(QUESTION_KINDS) === row && !row.closest('[data-turn-process-hidden], [data-turn-trigger], [data-chat-flow-kind="turn-trigger"], [data-chat-motion="collapse"]') && Array.from(row.querySelectorAll('[data-message-bubble]')).some(bubble => bubble.closest(QUESTION_KINDS) === row && bubble.getBoundingClientRect().width > 0 && bubble.getBoundingClientRect().height > 0)))?.node || null
+    }
+
+    function visibleQuestions(sessionId, doc = globalThis.document, origin) {
+      const chat = visibleChat(sessionId, doc, origin)
       if (chat === null) return []
-      const rows = chat.querySelectorAll(QUESTION_KINDS)
+      const scroller = chat.querySelector('[data-conversation-scroll]') || chat.querySelector('[data-chat-flow]')?.parentElement
+      if (scroller === undefined || scroller === null) return []
       const questions = []
-      for (const row of rows) {
-        if (row.closest('[data-turn-process-hidden], [data-turn-trigger], [data-chat-flow-kind="turn-trigger"]') !== null) continue
-        if (row.getBoundingClientRect().width <= 0) continue
-        const scroller = row.closest('[data-conversation-scroll]') || row.closest('[data-chat-flow]')?.parentElement
-        if (scroller === null || scroller === undefined) continue
+      const seenRows = new Set()
+      for (const row of chat.querySelectorAll(QUESTION_KINDS)) {
+        if (row.closest(QUESTION_KINDS) !== row || seenRows.has(row)) continue
+        if (row.closest('[data-turn-process-hidden], [data-turn-trigger], [data-chat-flow-kind="turn-trigger"], [data-chat-motion="collapse"]') !== null) continue
+        seenRows.add(row)
         for (const bubble of row.querySelectorAll('[data-message-bubble]')) {
           if (bubble.closest(QUESTION_KINDS) !== row) continue
-          const rect = bubble.getBoundingClientRect()
-          if (rect.width > 0 && rect.height > 0) questions.push({ row, bubble, rect, scroller })
+          if (bubble.closest('[data-submission-echo]') !== null) continue
+          const measured = measureBubble(bubble, scroller)
+          if (measured === null) continue
+          questions.push({ row, bubble, rect: measured.rect, visible: measured.visible, scroller })
+          break
         }
       }
       return questions
@@ -91,15 +154,11 @@ window.__ModuleLoader__.load({
 
     function questionOffset(question) {
       const scroller = question.scroller
-      return question.bubble.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop
+      return question.rect.top - scroller.getBoundingClientRect().top - scroller.clientTop
     }
 
     function questionInView(question) {
-      const rect = question.bubble.getBoundingClientRect()
-      const frame = question.scroller.getBoundingClientRect()
-      const top = frame.top + question.scroller.clientTop
-      const bottom = frame.bottom - question.scroller.clientTop
-      return rect.bottom > top && rect.top < bottom
+      return question.visible !== null
     }
 
     function scrollPositionFor(question) {
@@ -109,8 +168,24 @@ window.__ModuleLoader__.load({
       return Math.min(max, Math.max(0, top))
     }
 
-    function questionToJump(sessionId, doc = globalThis.document) {
-      const questions = visibleQuestions(sessionId, doc).map(question => ({ ...question, offset: questionOffset(question) }))
+    // DSH only pauses tail-follow after sampling the scroll and its end. Without that sample a streaming resize pulls the transcript back to the bottom.
+    // The host reads its own tail-follow flag synchronously on resize. Wait for native scroll events when nothing would overwrite the position; otherwise settle the host after writing.
+    function performScroll(scroller, top) {
+      const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      const target = Math.min(max, Math.max(0, top))
+      if (Math.abs(target - scroller.scrollTop) <= 0.01) return false
+      const view = scroller.ownerDocument?.defaultView
+      const hostOwnsScrollEnd = typeof scroller.onscrollend === 'function'
+      scroller.scrollTop = target
+      if (view !== null && view !== undefined && !hostOwnsScrollEnd) {
+        scroller.dispatchEvent(new view.Event('scroll'))
+        scroller.dispatchEvent(new view.Event('scrollend'))
+      }
+      return true
+    }
+
+    function questionToJump(sessionId, doc = globalThis.document, origin) {
+      const questions = visibleQuestions(sessionId, doc, origin).map(question => ({ ...question, offset: questionOffset(question) }))
       if (questions.length === 0) return { question: null, direction: null }
       const visible = questions.filter(question => questionInView(question))
       const pool = visible.length > 0 ? visible : questions
@@ -128,15 +203,14 @@ window.__ModuleLoader__.load({
       return { question: nearest, direction: target < current ? 'up' : 'down' }
     }
 
-    function jumpToQuestion(sessionId, doc = globalThis.document) {
-      const { question } = questionToJump(sessionId, doc)
+    function jumpToQuestion(sessionId, doc = globalThis.document, origin) {
+      const { question } = questionToJump(sessionId, doc, origin)
       if (question === null) return false
-      question.scroller.scrollTop = scrollPositionFor(question)
-      return true
+      return performScroll(question.scroller, scrollPositionFor(question))
     }
 
-    function questionToJumpDown(sessionId, doc = globalThis.document) {
-      const questions = visibleQuestions(sessionId, doc).map(question => ({ ...question, offset: questionOffset(question) }))
+    function questionToJumpDown(sessionId, doc = globalThis.document, origin) {
+      const questions = visibleQuestions(sessionId, doc, origin).map(question => ({ ...question, offset: questionOffset(question) }))
       if (questions.length === 0) return { question: null, direction: null }
       const scroller = questions[0].scroller
       const current = scroller.scrollTop
@@ -147,15 +221,11 @@ window.__ModuleLoader__.load({
       return { question: null, direction: null }
     }
 
-    function jumpToNextQuestion(sessionId, doc = globalThis.document) {
-      const target = questionToJumpDown(sessionId, doc)
+    function jumpToNextQuestion(sessionId, doc = globalThis.document, origin) {
+      const target = questionToJumpDown(sessionId, doc, origin)
       if (target.direction === null) return false
-      if (target.question !== null) {
-        target.question.scroller.scrollTop = scrollPositionFor(target.question)
-      } else {
-        target.scroller.scrollTop = target.bottom
-      }
-      return true
+      if (target.question !== null) return performScroll(target.question.scroller, scrollPositionFor(target.question))
+      return performScroll(target.scroller, target.bottom)
     }
 
     const messages = {
@@ -191,7 +261,7 @@ window.__ModuleLoader__.load({
           'data-dsh-jump-latest-answer': '',
           'aria-label': upLabel,
           title: upLabel,
-          onClick: () => { jumpToQuestion(sessionId, document) },
+          onClick: event => { jumpToQuestion(sessionId, document, event?.currentTarget) },
         }, icon('M8 13V5M4.5 8.5 8 5l3.5 3.5M3 2.5h10')),
         h('button', {
           type: 'button',
@@ -199,7 +269,7 @@ window.__ModuleLoader__.load({
           'data-dsh-jump-next-question': '',
           'aria-label': downLabel,
           title: downLabel,
-          onClick: () => { jumpToNextQuestion(sessionId, document) },
+          onClick: event => { jumpToNextQuestion(sessionId, document, event?.currentTarget) },
         }, icon('M8 3v8M4.5 7.5 8 11l3.5-3.5M3 13.5h10')),
       )
     }

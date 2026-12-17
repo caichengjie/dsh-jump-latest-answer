@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-jump-latest-answer",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Adds two session header buttons for navigating user questions: up to the nearest or previous question, and down to the next question and then the bottom of the conversation.",
   "license": "MIT",
   "author": "caichengjie (https://github.com/caichengjie)",
